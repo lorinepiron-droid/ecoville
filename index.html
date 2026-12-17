@@ -159,6 +159,8 @@ select, input[type=text] { font: inherit; font-weight: 800; padding: 9px 10px; b
 .avatar { width: 38px; height: 38px; border-radius: 50%; border: 3px solid var(--ink); display: grid; place-items: center; flex: none; font-family: var(--comic); font-size: 1.3rem; color: #fff; -webkit-text-stroke: 1px var(--ink); paint-order: stroke fill; box-shadow: 2px 2px 0 var(--ink); }
 .joined { font-family: var(--comic); letter-spacing: 0.05em; font-size: 0.9rem; flex: none; padding: 2px 8px; border-radius: 8px; border: 2px solid var(--ink); background: #eee; }
 .joined.on { background: #7bd389; }
+button.joined { cursor: pointer; font: inherit; font-family: var(--comic); letter-spacing: 0.05em; font-size: 0.9rem; color: var(--ink); }
+button.joined:hover { background: #ff8a70; }
 .steps { margin: 6px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; counter-reset: s; }
 .steps li { display: flex; gap: 10px; align-items: center; font-weight: 800; }
 .steps li::before { counter-increment: s; content: counter(s); width: 28px; height: 28px; flex: none; border-radius: 50%; border: 2px solid var(--ink); background: var(--sun); display: grid; place-items: center; font-family: var(--comic); font-size: 1rem; }
@@ -701,7 +703,7 @@ const PEER_PREFIX = "ecoville-qst-";
 const LETTERS = "ABCD";
 
 // ---------- version : l'écran et les téléphones doivent afficher la même ----------
-const APP_VERSION = "9";
+const APP_VERSION = "10";
 function checkVersion() {
   const base = location.pathname;
   fetch(base + "?_=" + Date.now(), { cache: "no-store" }).then(r => r.ok ? r.text() : "").then(txt => {
@@ -913,9 +915,9 @@ function startHost() {
   const failTimer = setTimeout(() => { if (net !== "on") { net = "off"; render(); } }, 12000);
   p.on("open", () => { clearTimeout(failTimer); net = "on"; render(); });
   p.on("connection", conn => {
-    conn.on("open", () => { conns.set(conn.peer, { conn, team: null }); sfx.tap(); render(); });
+    conn.on("open", () => { conns.set(conn.peer, { conn, team: null, did: null, last: null }); sendView(conn.peer, true); scheduleRender(); });
     conn.on("data", d => onPhone(conn.peer, d));
-    conn.on("close", () => { conns.delete(conn.peer); render(); });
+    conn.on("close", () => { if (conns.delete(conn.peer)) scheduleRender(); });
     conn.on("error", () => {});
   });
   p.on("disconnected", () => { setTimeout(() => { try { if (!p.destroyed && p.disconnected) p.reconnect(); } catch {} }, 1500); });
@@ -925,19 +927,32 @@ function startHost() {
   });
 }
 
+let renderPending = null;
+function scheduleRender() { if (renderPending) return; renderPending = setTimeout(() => { renderPending = null; render(); }, 150); }
 function teamHasPhone(i) { for (const c of conns.values()) if (c.team === i) return true; return false; }
 
 function onPhone(pid, d) {
   const c = conns.get(pid); if (!c || !d || typeof d !== "object") return;
-  if (d.t === "join" && Number.isInteger(d.team) && d.team >= 0 && d.team < G.nTeams) { if (c.team !== d.team) sfx.join(); c.team = d.team; render(); }
+  if (d.t === "join" && Number.isInteger(d.team) && d.team >= 0 && d.team < G.nTeams) {
+    if (c.team === d.team) return;
+    const did = typeof d.did === "string" ? d.did.slice(0, 40) : null;
+    for (const [opid, o] of conns) {
+      if (opid === pid || o.team !== d.team) continue;
+      if (did && o.did === did) { conns.delete(opid); try { o.conn.close(); } catch {} } // même appareil reconnecté
+      else { try { c.conn.send({ t: "taken", team: d.team }); } catch {} return; }
+    }
+    c.team = d.team; c.did = did; sfx.join(); scheduleRender();
+  }
   else if (d.t === "pick" && G.phase === "choose" && c.team === G.chooser && DMAP[d.k]) chooseDistrict(d.k);
   else if (d.t === "ans" && G.phase === "question" && c.team != null && Number.isInteger(d.i) && d.qid === G.cur.qid) setAnswer(c.team, d.i, false);
-  else if (d.t === "hello") sendView(pid);
+  else if (d.t === "hello") sendView(pid, true);
+  else if (d.t === "leave" && c.team != null) { c.team = null; scheduleRender(); }
 }
 
 function viewFor(team) {
   const v = { ver: APP_VERSION, phase: G.phase, round: G.round, rounds: G.rounds, room: G.room,
     teams: (G.phase === "lobby" ? G.names.slice(0, G.nTeams) : G.teams.map(t => t.name)).map((n, i) => ({ name: n, color: TEAM_PRESETS[i].color, phone: teamHasPhone(i) })) };
+  v.full = v.teams.every(t => t.phone);
   if (G.phase === "lobby" && G.intro != null) v.intro = G.intro;
   if (team == null || team >= G.nTeams) return v;
   v.team = team;
@@ -959,7 +974,15 @@ function viewFor(team) {
   if (G.phase === "lobby" && G.intro != null) v.intro = G.intro;
   return v;
 }
-function sendView(pid) { const c = conns.get(pid); if (c && c.conn.open) { try { c.conn.send(viewFor(c.team)); } catch {} } }
+function sendView(pid, force) {
+  const c = conns.get(pid); if (!c || !c.conn.open) return;
+  const v = viewFor(c.team); if (v.q) v.q.left = undefined;
+  const key = JSON.stringify(v);
+  if (!force && key === c.last) return;
+  c.last = key;
+  if (G.cur && v.q) v.q.left = Math.max(0, Math.ceil((G.cur.endsAt - Date.now()) / 1000));
+  try { c.conn.send(v); } catch {}
+}
 function broadcast() { for (const pid of conns.keys()) sendView(pid); }
 
 // ---------- déroulement ----------
@@ -1115,7 +1138,8 @@ function renderLobby() {
           <span class="phones-count ${conns.size ? "" : "zero"}">${conns.size} TÉLÉPHONE${conns.size > 1 ? "S" : ""} CONNECTÉ${conns.size > 1 ? "S" : ""}</span>
           <span class="label">CODE DE LA SALLE</span>
           <span class="code">${esc(G.room)}</span>
-          <ol class="steps"><li>Un téléphone par équipe scanne le QR code</li><li>Chaque groupe choisit son équipe</li><li>On lance la quête !</li></ol>
+          <ol class="steps"><li>UN SEUL téléphone par équipe scanne le QR code</li><li>Chaque groupe choisit son équipe</li><li>On lance la quête !</li></ol>
+          <span class="hint">Une équipe prise par erreur ? Cliquez sur « PRÊTE ! ✕ » dans les réglages pour la libérer.</span>
           <span class="url">${esc(url)}</span>
         </div>
       </div>` : net === "connecting" ? `<p class="netnote">Ouverture de la salle pour les téléphones…</p>` : `
@@ -1123,7 +1147,7 @@ function renderLobby() {
   const teamRows = G.names.slice(0, G.nTeams).map((n, i) => `
       <div class="teamedit">${avatar(n, TEAM_PRESETS[i].color)}
         <input type="text" id="tn${i}" data-i="${i}" value="${esc(n)}" maxlength="22" aria-label="Nom de l'équipe ${i + 1}">
-        <span class="joined ${teamHasPhone(i) ? "on" : ""}">${teamHasPhone(i) ? "PRÊTE !" : "…"}</span></div>`).join("");
+        ${teamHasPhone(i) ? `<button class="joined on" data-free="${i}" title="Libérer cette équipe (déconnecter son téléphone)">PRÊTE ! ✕</button>` : `<span class="joined">…</span>`}</div>`).join("");
   return `
   <header class="hero">
     <div><span class="logo">ÉCO<span class="v">VILLE</span></span><div class="tagline">La quête écologique de toute la classe</div><div class="row" style="margin-top:10px">${CREDIT}<span class="ver">version ${APP_VERSION}</span></div></div>
@@ -1271,6 +1295,12 @@ function render() {
     }));
     app.querySelectorAll("[id^=tn]").forEach(el => el.addEventListener("input", e => { G.names[+e.target.dataset.i] = e.target.value; saveSetup(); }));
     app.querySelectorAll("[id^=tn]").forEach(el => el.addEventListener("change", () => render()));
+    // l'enseignant libère une équipe prise par erreur : son téléphone est déconnecté
+    app.querySelectorAll("button[data-free]").forEach(b => b.addEventListener("click", () => {
+      const team = +b.dataset.free;
+      for (const [pid, c] of conns) if (c.team === team) { try { c.conn.send({ t: "kicked" }); } catch {} c.team = null; setTimeout(() => { try { c.conn.close(); } catch {} conns.delete(pid); scheduleRender(); }, 400); }
+      sfx.tap(); render();
+    }));
     $("#start").addEventListener("click", startGame);
     $("#story").addEventListener("click", () => setIntro(0));
   } else {
@@ -1296,7 +1326,9 @@ function render() {
 // =====================================================================
 //  MODE TÉLÉPHONE (manette d'équipe)
 // =====================================================================
-const P = { room: null, team: null, view: null, conn: null, peer: null, status: "connexion", answered: null, localLeft: 0, timer: null, li: 0, introDone: false, shown: null, fails: 0, err: "", openTimer: null };
+const P = { room: null, team: null, view: null, conn: null, peer: null, status: "connexion", answered: null, localLeft: 0, timer: null, li: 0, introDone: false, shown: null, fails: 0, err: "", openTimer: null, lastHtml: null, stopped: false, note: "" };
+// identifiant de l'appareil : permet de reprendre sa place dans son équipe après une coupure
+P.did = (() => { let d = store.get("ecoville-device"); if (!d) { d = Math.random().toString(36).slice(2, 12); store.set("ecoville-device", d); } return d; })();
 
 function startPhone(room) {
   P.room = room.toUpperCase();
@@ -1304,11 +1336,12 @@ function startPhone(room) {
   if (mem && mem.room === P.room) { P.team = mem.team; P.introDone = true; }
   renderPhone();
   if (typeof Peer === "undefined" || typeof RTCPeerConnection === "undefined") { P.status = "indisponible"; return renderPhone(); }
-  createPhonePeer();
+  setTimeout(createPhonePeer, Math.random() * 1200);
   // retour sur l'onglet (écran verrouillé, appli changée) : on vérifie la connexion
   document.addEventListener("visibilitychange", () => { if (!document.hidden && !(P.conn && P.conn.open)) retryPhone("retour"); });
 }
 function createPhonePeer() {
+  if (P.stopped) return;
   try { P.peer && P.peer.destroy(); } catch {}
   let peerObj;
   try { peerObj = new Peer({ debug: 0, ...(window.ECO_PEER_OPTS || {}) }); } catch (e) { P.err = "peer"; return failPhone(); }
@@ -1323,11 +1356,12 @@ function createPhonePeer() {
   peerObj.on("disconnected", () => { if (P.peer === peerObj && !(P.conn && P.conn.open)) failPhone(); });
 }
 function failPhone() {
+  if (P.stopped) return;
   P.fails++; P.status = "nouvel essai"; renderPhone();
   clearTimeout(P.openTimer);
-  setTimeout(createPhonePeer, Math.min(8000, 1500 * P.fails));
+  setTimeout(createPhonePeer, Math.min(20000, 1500 * 2 ** Math.min(P.fails - 1, 4)) + Math.random() * 1500);
 }
-function retryPhone(why) { P.err = why || ""; P.fails = 0; createPhonePeer(); }
+function retryPhone(why) { if (P.stopped) return; P.err = why || ""; P.fails = 0; createPhonePeer(); }
 function connectPhone() {
   if (P.conn && P.conn.open) return;
   if (!P.peer || P.peer.destroyed || P.peer.disconnected) return failPhone();
@@ -1336,18 +1370,28 @@ function connectPhone() {
   const conn = P.peer.connect(PEER_PREFIX + P.room.toLowerCase(), { reliable: true });
   P.conn = conn;
   clearTimeout(P.openTimer);
-  P.openTimer = setTimeout(() => { if (P.conn === conn && !conn.open) { P.err = "délai dépassé"; try { conn.close(); } catch {} failPhone(); } }, 10000);
-  conn.on("open", () => { if (P.conn !== conn) return; clearTimeout(P.openTimer); P.fails = 0; P.err = ""; P.status = "connecté"; if (P.team != null) conn.send({ t: "join", team: P.team }); conn.send({ t: "hello" }); renderPhone(); });
+  P.openTimer = setTimeout(() => { if (P.conn === conn && !conn.open) { P.err = "délai dépassé"; try { conn.close(); } catch {} failPhone(); } }, 15000);
+  conn.on("open", () => { if (P.conn !== conn) return; clearTimeout(P.openTimer); P.fails = 0; P.err = ""; P.status = "connecté"; if (P.team != null) conn.send({ t: "join", team: P.team, did: P.did }); conn.send({ t: "hello" }); renderPhone(); });
   conn.on("data", v => { if (P.conn === conn) onView(v); });
-  conn.on("close", () => { if (P.conn !== conn) return; P.status = "reconnexion"; renderPhone(); setTimeout(connectPhone, 2000); });
+  conn.on("close", () => { if (P.conn !== conn || P.stopped) return; P.status = "reconnexion"; renderPhone(); setTimeout(connectPhone, 1500 + Math.random() * 2000); });
   conn.on("error", () => {});
 }
 function send(msg) { if (P.conn && P.conn.open) try { P.conn.send(msg); } catch {} }
 function onView(v) {
   if (!v || typeof v !== "object") return;
+  if (v.t === "kicked") {
+    P.team = null; store.set("ecoville-phone", null); P.stopped = true; P.status = "déconnecté"; P.kicked = true; clearTimeout(P.openTimer);
+    try { P.conn && P.conn.close(); P.peer && P.peer.destroy(); } catch {}
+    return renderPhone();
+  }
+  if (v.t === "taken") {
+    P.team = null; store.set("ecoville-phone", null);
+    P.note = "Cette équipe a déjà son téléphone. Choisis une autre équipe, ou joue sur le téléphone de ton équipe.";
+    sfx.bad(); return renderPhone();
+  }
   const prev = P.view;
   P.view = v;
-  if (P.team != null && v.team == null) send({ t: "join", team: P.team });
+  if (P.team != null && v.team == null) send({ t: "join", team: P.team, did: P.did });
   if (v.q && (!prev || !prev.q || prev.q.qid !== v.q.qid)) { P.answered = v.q.mine; startLocalTimer(v.q.left); sfx.question(); buzz(120, 2); }
   const revealNow = v.phase === "reveal" && prev && prev.phase !== "reveal";
   if (prev && prev.phase !== v.phase && v.phase === "choose") sfx.page();
@@ -1402,6 +1446,7 @@ function renderPhone() {
     if (P.shown === key) return;
     P.shown = key;
     const last = introIdx === INTRO.length - 1;
+    P.lastHtml = null; P.pickSig = null;
     app.innerHTML = `<div class="phone introwrap">
       <div class="ph-head"><span class="logo">ÉCO<span class="v">VILLE</span></span><span class="ver">version ${APP_VERSION}</span></div>
       ${introSlide(introIdx)}
@@ -1417,7 +1462,9 @@ function renderPhone() {
   const connCls = P.status === "connecté" ? "" : "off";
   const mascotSm = MASCOT.replace('class="mascot"', 'class="mascot sm"');
   let body = "";
-  if (!v) {
+  if (P.kicked) {
+    body = `<div class="talk">${mascotSm}<div class="bubble">Le professeur a libéré cette place. Si c'était une erreur, scanne à nouveau le QR code.</div></div>`;
+  } else if (!v) {
     const msg = P.status === "indisponible" ? "Ce navigateur ne permet pas de jouer. Ouvre le lien dans Chrome ou Safari." : P.status === "salle introuvable" ? `Je ne trouve pas la salle ${esc(P.room)}. Vérifie que le tableau affiche bien ce code. Nouvel essai…` : P.fails ? `Connexion difficile, nouvel essai (${P.fails})…` : "Connexion à la salle…";
     body = `<div class="talk">${mascotSm}<div class="bubble">${msg}</div></div>
       ${P.fails >= 2 || P.status === "indisponible" ? `<div class="ph-help">Ça bloque ? Essaie dans l'ordre :
@@ -1426,10 +1473,21 @@ function renderPhone() {
         <span>3. Vérifie que le tableau affiche toujours le QR code.</span>
         <button class="btn small" id="retry">Réessayer</button>
         <small>Détail technique : ${esc(P.err || P.status)}</small></div>` : ""}`;
+  } else if (P.team == null && v.full) {
+    body = `<div class="talk">${mascotSm}<div class="bubble">Les ${v.teams.length} équipes ont déjà leur téléphone. Rejoins ton équipe et suis la partie au tableau !</div></div>`;
+    if (!P.stopped) { P.stopped = true; clearTimeout(P.openTimer); setTimeout(() => { try { P.conn && P.conn.close(); P.peer && P.peer.destroy(); } catch {} }, 300); }
+    P.status = "spectateur";
   } else if (P.team == null) {
-    body = `<div class="talk">${mascotSm}<div class="bubble">Salut ! Quelle est ton équipe ?</div></div>
+    const sig = v.teams.map(t => t.name + t.color).join("|") + "#" + P.note + "#" + P.status;
+    const pick = app.querySelector('.ph-pick[data-kind="teams"]');
+    if (pick && P.pickSig === sig) {
+      v.teams.forEach((t, i) => { const b = pick.querySelector(`button[data-team="${i}"]`); if (!b) return; b.disabled = !!t.phone; const sm = b.querySelector("small"); if (sm) sm.textContent = t.phone ? "déjà prise" : "libre"; });
+      return;
+    }
+    P.pickSig = sig;
+    body = `<div class="talk">${mascotSm}<div class="bubble">${P.note ? esc(P.note) : "Salut ! Quelle est ton équipe ? Un seul téléphone par équipe."}</div></div>
       <button class="btn white small" id="replay">▶ Revoir l'histoire</button>
-      <div class="ph-pick">${v.teams.map((t, i) => `<button data-team="${i}" style="background:${t.color}"><span class="nmx">${esc(t.name)}<small>${t.phone ? "déjà un téléphone" : "libre"}</small></span></button>`).join("")}</div>`;
+      <div class="ph-pick" data-kind="teams">${v.teams.map((t, i) => `<button data-team="${i}" style="background:${t.color}" ${t.phone ? "disabled" : ""}><span class="nmx">${esc(t.name)}<small>${t.phone ? "déjà prise" : "libre"}</small></span></button>`).join("")}</div>`;
   } else if (v.team == null && v.phase !== "lobby") {
     body = `<div class="talk">${mascotSm}<div class="bubble">Je retrouve ton équipe…</div></div>`;
   } else {
@@ -1452,19 +1510,23 @@ function renderPhone() {
     } else if (v.phase === "event") body = head + `<div class="panel news ${v.event.good ? "good" : ""}"><span class="flash">${v.event.good ? "BONNE NOUVELLE" : "FLASH INFO"}</span><h2 style="font-size:2rem">${esc(v.event.title.toUpperCase())}</h2><p style="font-size:1rem">${esc(v.event.text)}</p></div>`;
     else if (v.phase === "end") body = head + `<div class="talk">${mascotSm}<div class="bubble">${v.won ? "Écoville est sauvée, bravo !" : "Fin de la quête !"} Votre équipe termine ${v.me.rank}e avec ${v.me.score} points.</div></div>`;
   }
-  app.innerHTML = `<div class="phone">
+  const html = `<div class="phone">
     <div class="ph-head"><span class="logo">ÉCO<span class="v">VILLE</span></span><div class="row" style="gap:8px;flex-wrap:nowrap"><span class="ph-conn ${connCls}">${esc(P.status.toUpperCase())}</span><button class="iconbtn" id="phsound" style="width:40px;height:40px" aria-label="${soundOn ? "Couper le son" : "Activer le son"}">${soundOn ? SOUND_ON : SOUND_OFF}</button></div></div>
     <div class="slidein" style="display:flex;flex-direction:column;gap:14px">${body}</div>
     <div style="display:flex;justify-content:center;margin-top:10px">${CREDIT}</div>
     <p class="ver" style="text-align:center;margin:8px 0 0">version ${APP_VERSION}${v && v.ver && v.ver !== APP_VERSION ? " · le tableau a la version " + esc(v.ver) + " : rechargez la page" : ""}</p></div>`;
+  if (!html.includes('data-kind="teams"')) P.pickSig = null;
+  if (html === P.lastHtml) return; // rien n'a changé : on ne touche pas à l'écran (les doigts ne ratent plus les boutons)
+  P.lastHtml = html;
+  app.innerHTML = html;
   app.querySelectorAll(".ph-pick button[data-team]").forEach(b => b.addEventListener("click", () => {
-    initAudio(); sfx.join(); P.team = +b.dataset.team; store.set("ecoville-phone", { room: P.room, team: P.team }); send({ t: "join", team: P.team }); renderPhone();
+    initAudio(); sfx.join(); P.note = ""; P.team = +b.dataset.team; store.set("ecoville-phone", { room: P.room, team: P.team }); send({ t: "join", team: P.team, did: P.did }); renderPhone();
   }));
   app.querySelectorAll(".ph-pick button[data-k]").forEach(b => b.addEventListener("click", () => { initAudio(); sfx.tap(); send({ t: "pick", k: b.dataset.k }); }));
   app.querySelectorAll(".ph-ans button").forEach(b => b.addEventListener("click", () => {
     if (P.answered != null) return; initAudio(); sfx.tap(); P.answered = +b.dataset.a; send({ t: "ans", i: P.answered, qid: P.view.q.qid }); renderPhone();
   }));
-  $("#change")?.addEventListener("click", () => { P.team = null; store.set("ecoville-phone", null); renderPhone(); });
+  $("#change")?.addEventListener("click", () => { P.team = null; store.set("ecoville-phone", null); send({ t: "leave" }); renderPhone(); });
   $("#replay")?.addEventListener("click", () => { initAudio(); sfx.page(); P.introDone = false; P.li = 0; renderPhone(); });
   $("#retry")?.addEventListener("click", () => { initAudio(); sfx.tap(); retryPhone("manuel"); });
   $("#phsound")?.addEventListener("click", () => { soundOn = !soundOn; store.set("ecoville-sound", soundOn); initAudio(); if (soundOn) sfx.tap(); renderPhone(); });
