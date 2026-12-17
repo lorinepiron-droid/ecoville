@@ -344,7 +344,8 @@ button.joined:hover { background: #ff8a70; }
 <div class="wrap" id="app"></div>
 <div class="confetti" id="confetti" aria-hidden="true"></div>
 
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/firebase@10.14.1/firebase-app-compat.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/firebase@10.14.1/firebase-database-compat.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
 <script>
 // =====================================================================
@@ -699,11 +700,21 @@ const TEAM_PRESETS = [
 const YEARS = ["1re", "2e", "3e", "4e", "5e", "6e"];
 const degreeOf = y => (y <= 2 ? 1 : y <= 4 ? 2 : 3);
 const START_HEALTH = 20, GOAL = 80;
-const PEER_PREFIX = "ecoville-qst-";
+// Base de données temps réel (Firebase, formule gratuite) : relie les téléphones au tableau
+const FIREBASE_URL = "https://ecoville-8b58d-default-rtdb.europe-west1.firebasedatabase.app";
+const FB = () => window.ECO_FB_URL || FIREBASE_URL;
+let fdb = null;
+function fbInit() {
+  if (fdb) return fdb;
+  if (typeof firebase === "undefined") return null;
+  try { const app = firebase.initializeApp({ databaseURL: FB() }); fdb = firebase.database(app); } catch (e) { return null; }
+  return fdb;
+}
+const clean = v => JSON.parse(JSON.stringify(v)); // Firebase refuse les valeurs « undefined »
 const LETTERS = "ABCD";
 
 // ---------- version : l'écran et les téléphones doivent afficher la même ----------
-const APP_VERSION = "10";
+const APP_VERSION = "11";
 function checkVersion() {
   const base = location.pathname;
   fetch(base + "?_=" + Date.now(), { cache: "no-store" }).then(r => r.ok ? r.text() : "").then(txt => {
@@ -907,24 +918,59 @@ let tickHandle = null, lastSec = null;
 function saveSetup() { store.set("ecoville-setup", { room: G.room, year: G.year, nTeams: G.nTeams, rounds: G.rounds, timer: G.timer, names: G.names }); }
 function phoneUrl() { return location.href.split("#")[0].split("?")[0] + "?salle=" + G.room; }
 
+let hostRef = null, lobbyKey = null;
 function startHost() {
-  if (typeof Peer === "undefined" || typeof RTCPeerConnection === "undefined") { net = "off"; return render(); }
-  let p;
-  try { p = new Peer(PEER_PREFIX + G.room.toLowerCase(), { debug: 0, ...(window.ECO_PEER_OPTS || {}) }); } catch { net = "off"; return render(); }
-  peer = p;
-  const failTimer = setTimeout(() => { if (net !== "on") { net = "off"; render(); } }, 12000);
-  p.on("open", () => { clearTimeout(failTimer); net = "on"; render(); });
-  p.on("connection", conn => {
-    conn.on("open", () => { conns.set(conn.peer, { conn, team: null, did: null, last: null }); sendView(conn.peer, true); scheduleRender(); });
-    conn.on("data", d => onPhone(conn.peer, d));
-    conn.on("close", () => { if (conns.delete(conn.peer)) scheduleRender(); });
-    conn.on("error", () => {});
+  const db = fbInit();
+  if (!db) { net = "off"; return render(); }
+  const sid = Math.random().toString(36).slice(2, 10);
+  const failTimer = setTimeout(() => { if (net !== "on") { net = "off"; render(); } }, 15000);
+  const claim = () => {
+    const rref = db.ref("rooms/" + G.room);
+    // réserver la salle : libre, ou abandonnée depuis plus de 2 minutes
+    rref.child("host").transaction(cur => {
+      if (cur && cur.sid !== sid && cur.online && Date.now() - (cur.seen || 0) < 120000) return;
+      return { sid, online: true, seen: Date.now() };
+    }, (err, committed) => {
+      if (err) { clearTimeout(failTimer); net = "off"; return render(); }
+      if (!committed) { G.room = newRoom(); saveSetup(); return claim(); }
+      rref.child("inbox").remove();
+      hostRef = rref; lobbyKey = null;
+      attachHost(rref, sid);
+      clearTimeout(failTimer); net = "on"; render();
+    }, false);
+  };
+  claim();
+}
+function attachHost(rref, sid) {
+  const mkConn = pid => ({ open: true, send: v => rref.child("views/" + pid).set(clean(v)).catch(() => {}), close() { this.open = false; rref.child("views/" + pid).remove(); rref.child("phones/" + pid).remove(); } });
+  rref.child("phones").on("child_added", snap => {
+    const pid = snap.key;
+    conns.set(pid, { conn: mkConn(pid), team: null, did: pid, last: null });
+    sendView(pid, true); scheduleRender();
   });
-  p.on("disconnected", () => { setTimeout(() => { try { if (!p.destroyed && p.disconnected) p.reconnect(); } catch {} }, 1500); });
-  p.on("error", e => {
-    if (e.type === "unavailable-id") { clearTimeout(failTimer); p.destroy(); G.room = newRoom(); saveSetup(); startHost(); render(); }
-    else if (["browser-incompatible", "network", "server-error", "socket-error", "ssl-unavailable"].includes(e.type) && net !== "on") { clearTimeout(failTimer); net = "off"; render(); }
+  rref.child("phones").on("child_removed", snap => { if (conns.delete(snap.key)) scheduleRender(); });
+  rref.child("inbox").on("child_added", snap => {
+    const m = snap.val(); snap.ref.remove();
+    if (m && typeof m.from === "string" && conns.has(m.from) && m.m && typeof m.m === "object") onPhone(m.from, m.m);
   });
+  // présence du tableau (et retour après une coupure réseau)
+  fdb.ref(".info/connected").on("value", c => {
+    if (c.val() !== true) return;
+    rref.child("host").onDisconnect().update({ online: false });
+    rref.child("host").update({ sid, online: true, seen: Date.now() });
+    lobbyKey = null; publishLobby();
+  });
+  setInterval(() => rref.child("host/seen").set(Date.now()).catch(() => {}), 30000);
+}
+// la liste des équipes, lisible par les téléphones sans connexion permanente
+function publishLobby() {
+  if (!hostRef) return;
+  const v = viewFor(null);
+  const lob = clean({ phase: G.phase, teams: v.teams, full: v.full, ver: APP_VERSION });
+  const key = JSON.stringify(lob);
+  if (key === lobbyKey) return;
+  lobbyKey = key;
+  hostRef.child("lobby").set(lob).catch(() => {});
 }
 
 let renderPending = null;
@@ -1321,6 +1367,7 @@ function render() {
     }
   }
   broadcast();
+  publishLobby();
 }
 
 // =====================================================================
@@ -1335,53 +1382,72 @@ function startPhone(room) {
   const mem = store.get("ecoville-phone");
   if (mem && mem.room === P.room) { P.team = mem.team; P.introDone = true; }
   renderPhone();
-  if (typeof Peer === "undefined" || typeof RTCPeerConnection === "undefined") { P.status = "indisponible"; return renderPhone(); }
-  setTimeout(createPhonePeer, Math.random() * 1200);
-  // retour sur l'onglet (écran verrouillé, appli changée) : on vérifie la connexion
-  document.addEventListener("visibilitychange", () => { if (!document.hidden && !(P.conn && P.conn.open)) retryPhone("retour"); });
+  if (!fbInit()) { P.status = "indisponible"; return renderPhone(); }
+  // un téléphone d'équipe se connecte en temps réel ; les autres lisent seulement la liste des équipes
+  setTimeout(() => (P.team != null ? goRealtime() : pollLobby()), Math.random() * 800);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) retryPhone("retour"); });
 }
-function createPhonePeer() {
-  if (P.stopped) return;
-  try { P.peer && P.peer.destroy(); } catch {}
-  let peerObj;
-  try { peerObj = new Peer({ debug: 0, ...(window.ECO_PEER_OPTS || {}) }); } catch (e) { P.err = "peer"; return failPhone(); }
-  P.peer = peerObj;
-  peerObj.on("open", () => { if (P.peer === peerObj) connectPhone(); });
-  peerObj.on("error", e => {
-    if (P.peer !== peerObj) return;
-    P.err = e.type || "erreur";
-    if (e.type === "peer-unavailable") { P.status = "salle introuvable"; P.fails++; renderPhone(); clearTimeout(P.openTimer); setTimeout(connectPhone, 3000); }
-    else failPhone();
-  });
-  peerObj.on("disconnected", () => { if (P.peer === peerObj && !(P.conn && P.conn.open)) failPhone(); });
+let pollTimer = null;
+function pollLobby() {
+  clearTimeout(pollTimer);
+  if (P.stopped || P.rt) return;
+  const base = FB() + "/rooms/" + P.room;
+  Promise.all([fetch(base + "/host.json", { cache: "no-store" }).then(r => r.json()), fetch(base + "/lobby.json", { cache: "no-store" }).then(r => r.json())])
+    .then(([host, lobby]) => {
+      if (P.rt || P.stopped) return;
+      if (!host || !lobby) { P.status = "salle introuvable"; P.fails++; renderPhone(); pollTimer = setTimeout(pollLobby, 4000); return; }
+      P.fails = 0; P.err = ""; P.status = "en ligne";
+      P.view = { ver: lobby.ver, phase: lobby.phase, teams: lobby.teams || [], full: !!lobby.full, room: P.room };
+      renderPhone();
+      pollTimer = setTimeout(pollLobby, 2500);
+    })
+    .catch(e => { P.err = "réseau"; failPhone(); });
+}
+function goRealtime() {
+  if (P.rt || P.stopped) return;
+  P.rt = true; clearTimeout(pollTimer);
+  const db = fbInit();
+  P.rref = db.ref("rooms/" + P.room);
+  const me = P.rref.child("phones/" + P.did);
+  P.status = "connexion"; renderPhone();
+  P.onConn = c => {
+    if (P.stopped) return;
+    if (c.val() === true) {
+      me.onDisconnect().remove();
+      me.set({ at: firebase.database.ServerValue.TIMESTAMP }).then(() => {
+        P.fails = 0; P.err = ""; P.status = "connecté";
+        send({ t: "hello" });
+        if (P.team != null) send({ t: "join", team: P.team, did: P.did });
+        renderPhone();
+      }).catch(e => { P.err = e.code || "refusé"; P.status = "nouvel essai"; renderPhone(); });
+    } else if (P.status === "connecté") { P.status = "reconnexion"; renderPhone(); }
+  };
+  db.ref(".info/connected").on("value", P.onConn);
+  P.rref.child("views/" + P.did).on("value", snap => { const v = snap.val(); if (v && !P.stopped) onView(v); });
+}
+function phoneStop() {
+  P.stopped = true; clearTimeout(pollTimer);
+  try {
+    if (P.rref) { P.rref.child("phones/" + P.did).remove(); P.rref.child("views/" + P.did).off(); }
+    if (fdb) { if (P.onConn) fdb.ref(".info/connected").off("value", P.onConn); fdb.goOffline(); }
+  } catch {}
 }
 function failPhone() {
   if (P.stopped) return;
   P.fails++; P.status = "nouvel essai"; renderPhone();
-  clearTimeout(P.openTimer);
-  setTimeout(createPhonePeer, Math.min(20000, 1500 * 2 ** Math.min(P.fails - 1, 4)) + Math.random() * 1500);
+  pollTimer = setTimeout(() => (P.rt ? null : pollLobby()), Math.min(20000, 1500 * 2 ** Math.min(P.fails - 1, 4)) + Math.random() * 1500);
 }
-function retryPhone(why) { if (P.stopped) return; P.err = why || ""; P.fails = 0; createPhonePeer(); }
-function connectPhone() {
-  if (P.conn && P.conn.open) return;
-  if (!P.peer || P.peer.destroyed || P.peer.disconnected) return failPhone();
-  P.status = "connexion"; renderPhone();
-  try { P.conn && P.conn.close(); } catch {}
-  const conn = P.peer.connect(PEER_PREFIX + P.room.toLowerCase(), { reliable: true });
-  P.conn = conn;
-  clearTimeout(P.openTimer);
-  P.openTimer = setTimeout(() => { if (P.conn === conn && !conn.open) { P.err = "délai dépassé"; try { conn.close(); } catch {} failPhone(); } }, 15000);
-  conn.on("open", () => { if (P.conn !== conn) return; clearTimeout(P.openTimer); P.fails = 0; P.err = ""; P.status = "connecté"; if (P.team != null) conn.send({ t: "join", team: P.team, did: P.did }); conn.send({ t: "hello" }); renderPhone(); });
-  conn.on("data", v => { if (P.conn === conn) onView(v); });
-  conn.on("close", () => { if (P.conn !== conn || P.stopped) return; P.status = "reconnexion"; renderPhone(); setTimeout(connectPhone, 1500 + Math.random() * 2000); });
-  conn.on("error", () => {});
+function retryPhone(why) {
+  if (P.stopped) return;
+  P.err = why || "";
+  if (P.rt) { if (P.status !== "connecté" && fdb) { fdb.goOffline(); fdb.goOnline(); } }
+  else { P.fails = 0; pollLobby(); }
 }
-function send(msg) { if (P.conn && P.conn.open) try { P.conn.send(msg); } catch {} }
+function send(msg) { if (!P.rref || P.stopped) return; P.rref.child("inbox").push(clean({ from: P.did, m: msg })).catch(() => {}); }
 function onView(v) {
   if (!v || typeof v !== "object") return;
   if (v.t === "kicked") {
-    P.team = null; store.set("ecoville-phone", null); P.stopped = true; P.status = "déconnecté"; P.kicked = true; clearTimeout(P.openTimer);
-    try { P.conn && P.conn.close(); P.peer && P.peer.destroy(); } catch {}
+    P.team = null; store.set("ecoville-phone", null); P.status = "déconnecté"; P.kicked = true; phoneStop();
     return renderPhone();
   }
   if (v.t === "taken") {
@@ -1475,7 +1541,7 @@ function renderPhone() {
         <small>Détail technique : ${esc(P.err || P.status)}</small></div>` : ""}`;
   } else if (P.team == null && v.full) {
     body = `<div class="talk">${mascotSm}<div class="bubble">Les ${v.teams.length} équipes ont déjà leur téléphone. Rejoins ton équipe et suis la partie au tableau !</div></div>`;
-    if (!P.stopped) { P.stopped = true; clearTimeout(P.openTimer); setTimeout(() => { try { P.conn && P.conn.close(); P.peer && P.peer.destroy(); } catch {} }, 300); }
+    if (!P.stopped) setTimeout(phoneStop, 300);
     P.status = "spectateur";
   } else if (P.team == null) {
     const sig = v.teams.map(t => t.name + t.color).join("|") + "#" + P.note + "#" + P.status;
@@ -1520,7 +1586,9 @@ function renderPhone() {
   P.lastHtml = html;
   app.innerHTML = html;
   app.querySelectorAll(".ph-pick button[data-team]").forEach(b => b.addEventListener("click", () => {
-    initAudio(); sfx.join(); P.note = ""; P.team = +b.dataset.team; store.set("ecoville-phone", { room: P.room, team: P.team }); send({ t: "join", team: P.team, did: P.did }); renderPhone();
+    initAudio(); sfx.join(); P.note = ""; P.team = +b.dataset.team; store.set("ecoville-phone", { room: P.room, team: P.team });
+    if (P.rt) send({ t: "join", team: P.team, did: P.did }); else goRealtime();
+    renderPhone();
   }));
   app.querySelectorAll(".ph-pick button[data-k]").forEach(b => b.addEventListener("click", () => { initAudio(); sfx.tap(); send({ t: "pick", k: b.dataset.k }); }));
   app.querySelectorAll(".ph-ans button").forEach(b => b.addEventListener("click", () => {

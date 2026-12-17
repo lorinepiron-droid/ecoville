@@ -20,7 +20,9 @@ Si un téléphone n'arrive pas à se connecter (réseau de l'école trop filtré
 
 ## Comment ça marche
 
-L'écran et les téléphones se parlent directement (WebRTC). Un serveur public gratuit (PeerJS) sert seulement à les mettre en relation. Aucun compte élève n'est nécessaire et aucune donnée n'est stockée.
+Les téléphones et l'écran échangent par une base de données temps réel gratuite de Google (Firebase Realtime Database, projet « ecoville-8b58d », formule gratuite Spark). Seuls les téléphones qui ont rejoint une équipe y restent connectés : la formule gratuite accepte 100 appareils connectés en même temps, soit une quinzaine de classes jouant ensemble (1 tableau + 6 téléphones par classe). Aucun compte élève n'est nécessaire et aucune donnée personnelle n'est stockée.
+
+Règles de la base (onglet « Règles » de Realtime Database) : lecture et écriture autorisées uniquement sous `rooms/<code de 4 lettres>`.
 
 ## Modifier les questions
 
